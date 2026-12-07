@@ -11,7 +11,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUB = path.join(__dirname, 'public');
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'salaheddinebouaziz@gmail.com').toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'bouaziz.Autodz03';
-const SMTP = { host: process.env.SMTP_HOST, port: +process.env.SMTP_PORT || 465, user: process.env.SMTP_USER, pass: process.env.SMTP_PASS, from: process.env.SMTP_FROM || process.env.SMTP_USER, secure: process.env.SMTP_SECURE !== 'false' };
+const SMTP = { host: process.env.SMTP_HOST, port: +process.env.SMTP_PORT || 465, user: process.env.SMTP_USER, pass: (process.env.SMTP_PASS || '').replace(/\s+/g, ''), from: process.env.SMTP_FROM || process.env.SMTP_USER };
 const DEV_SHOW_CODE = process.env.DEV_SHOW_CODE === '1';
 const MAX_BODY = 40 * 1024 * 1024;
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -49,30 +49,35 @@ function authUser(req) {
 }
 function saveSessions() { const now = Date.now(); Object.keys(SESSIONS).forEach(k => SESSIONS[k].exp < now && delete SESSIONS[k]); writeJSON('sessions.json', SESSIONS); }
 
-/* ---------- SMTP (implicit TLS, e.g. Gmail port 465; SMTP_SECURE=false for a plain local relay) ---------- */
+/* ---------- SMTP: implicit TLS (port 465), STARTTLS (port 587) or plain (local test relay) ---------- */
 function sendMail(to, subject, text) {
   return new Promise((resolve, reject) => {
-    if (!SMTP.host) return reject(new Error('SMTP not configured'));
-    const sock = SMTP.secure ? tls.connect(SMTP.port, SMTP.host, { servername: SMTP.host }) : net.connect(SMTP.port, SMTP.host);
-    let done = false, acc = '', i = 0;
+    if (!SMTP.host) return reject(new Error('SMTP_HOST is not set'));
+    if (!SMTP.user || !SMTP.pass) return reject(new Error('SMTP_USER / SMTP_PASS are not set'));
+    const mode = process.env.SMTP_SECURE === 'false' ? 'plain' : (process.env.SMTP_SECURE === 'starttls' || SMTP.port === 587) ? 'starttls' : 'tls';
+    let sock = mode === 'tls' ? tls.connect(SMTP.port, SMTP.host, { servername: SMTP.host }) : net.connect(SMTP.port, SMTP.host);
+    let done = false, acc = '', waiter = null;
     const fin = e => { if (done) return; done = true; try { sock.destroy(); } catch (x) {} e ? reject(e) : resolve(); };
-    sock.setTimeout(20000, () => fin(new Error('SMTP timeout'))); sock.on('error', fin);
-    const b64 = s => Buffer.from(s).toString('base64');
-    const msg = ['From: BOUAZIZ AUTO <' + SMTP.from + '>', 'To: ' + to, 'Subject: =?UTF-8?B?' + b64(subject) + '?=', 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b64(text).replace(/(.{76})/g, '$1\r\n')].join('\r\n');
-    const steps = [[null, '220'], ['EHLO bouaziz', '250']];
-    if (SMTP.user) steps.push(['AUTH LOGIN', '334'], [b64(SMTP.user), '334'], [b64(SMTP.pass || ''), '235']);
-    steps.push(['MAIL FROM:<' + SMTP.from + '>', '250'], ['RCPT TO:<' + to + '>', '250'], ['DATA', '354'], [msg + '\r\n.', '250'], ['QUIT', '221']);
-    let cur = 0;
-    sock.on('data', d => {
-      acc += d.toString();
-      let k; while ((k = acc.indexOf('\r\n')) >= 0) {
-        const line = acc.slice(0, k); acc = acc.slice(k + 2);
-        if (/^\d{3}-/.test(line)) continue;                       // continuation line of a multi-line reply
-        if (!line.startsWith(steps[cur][1])) return fin(new Error('SMTP: ' + line));
-        cur++; if (cur >= steps.length) return fin();
-        sock.write(steps[cur][0] + '\r\n');
+    const hook = sk => { sk.setTimeout(20000, () => fin(new Error('SMTP timeout (check SMTP_HOST / SMTP_PORT)'))); sk.on('error', e => fin(new Error('SMTP connection: ' + e.message)));
+      sk.on('data', d => { acc += d.toString(); pump(); }); };
+    const pump = () => { let k; while (waiter && (k = acc.indexOf('\r\n')) >= 0) { const line = acc.slice(0, k); acc = acc.slice(k + 2); if (/^\d{3}-/.test(line)) continue; const w = waiter; waiter = null; w(line); } };
+    const reply = () => new Promise(r => { waiter = r; pump(); });
+    const cmd = async (c, exp) => { if (c !== null) sock.write(c + '\r\n'); const line = await reply(); if (!line.startsWith(exp)) throw new Error('SMTP says: ' + line); };
+    const b64 = x => Buffer.from(x).toString('base64');
+    (async () => {
+      hook(sock);
+      await cmd(null, '220'); await cmd('EHLO bouaziz', '250');
+      if (mode === 'starttls') {
+        await cmd('STARTTLS', '220'); acc = '';
+        sock.removeAllListeners('data'); sock = tls.connect({ socket: sock, servername: SMTP.host }); hook(sock);
+        await new Promise((ok, no) => { sock.once('secureConnect', ok); sock.once('error', no); });
+        await cmd('EHLO bouaziz', '250');
       }
-    });
+      await cmd('AUTH LOGIN', '334'); await cmd(b64(SMTP.user), '334'); await cmd(b64(SMTP.pass), '235');
+      await cmd('MAIL FROM:<' + SMTP.from + '>', '250'); await cmd('RCPT TO:<' + to + '>', '250'); await cmd('DATA', '354');
+      const msg = ['From: BOUAZIZ AUTO <' + SMTP.from + '>', 'To: ' + to, 'Subject: =?UTF-8?B?' + b64(subject) + '?=', 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b64(text).replace(/(.{76})/g, '$1\r\n')].join('\r\n');
+      await cmd(msg + '\r\n.', '250'); sock.write('QUIT\r\n'); fin();
+    })().catch(fin);
   });
 }
 
@@ -93,9 +98,10 @@ async function api(req, res, url) {
     OTP.set(pending, { uid: e.id, code: crypto.createHash('sha256').update(code).digest('hex'), exp: Date.now() + 10 * 60e3, tries: 0 });
     let mailed = false;
     try { await sendMail(e.email, 'BOUAZIZ AUTO — ' + code, 'رمز الدخول إلى BOUAZIZ AUTO: ' + code + '\nCode de connexion BOUAZIZ AUTO : ' + code + '\n\nصالح 10 دقائق / Valable 10 minutes.\nإذا لم تطلبه تجاهل هذه الرسالة / Ignorez ce message si vous n’êtes pas à l’origine de cette demande.'); mailed = true; }
-    catch (err) { console.error('[mail] failed:', err.message); console.log('[otp] code for ' + e.email + ' = ' + code + '  (email not sent)'); }
-    if (!mailed && !DEV_SHOW_CODE) { OTP.delete(pending); return send(res, 502, { err: 'mailFail' }); }
-    return send(res, 200, { pending, to: mask(e.email), dev: !mailed && DEV_SHOW_CODE ? code : undefined });
+    catch (err) { console.error('[mail] FAILED to send to ' + e.email + ': ' + err.message); console.log('[otp] code for ' + e.email + ' = ' + code + '  (email not sent)'); }
+    const local = /^(::1|127\.0\.0\.1|::ffff:127\.0\.0\.1)$/.test(ip);
+    if (!mailed && !(DEV_SHOW_CODE && local)) { OTP.delete(pending); return send(res, 502, { err: 'mailFail' }); }
+    return send(res, 200, { pending, to: mask(e.email), dev: !mailed && DEV_SHOW_CODE && local ? code : undefined });
   }
   if (p === '/api/verify' && req.method === 'POST') {
     const b = await body(req), o = OTP.get(String(b.pending || ''));
